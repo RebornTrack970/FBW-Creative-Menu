@@ -201,16 +201,20 @@ end
 --     the engine draws exactly that one for live ents),
 --   * basic ents: __get_mesh() / __get_mesh2(), else the mesh named like the
 --     type (what the engine does), minus the xar bents that have no such mesh
---     (same list as the INTERACT icons, Windows/win_creative_tex.lua),
---   * types that draw themselves (__on_render) are skipped (they may read the
---     world at their spot), except our own pictures, drawn from their param.
+--     (same list as the INTERACT icons, Windows/win_creative_tex.lua); they
+--     pulse only when __get_pulsates() returns true (FBW.exe: the type's pulse
+--     flag starts false, BEntSystem::ProcessFileForGameState),
+--   * types that draw themselves (__on_render: rings, bookmarks, respawn
+--     points, ...) have no model: they are drawn by their own __on_render, see
+--     "Types that draw themselves" below. Our own pictures are drawn from
+--     their param.
 -- Model = { meshes = { { mesh, tex }, ... }, scale, pulse } or false.
 -------------------------------------------------------------------------------
 local NO_MESH_BENTS = { bent_ammo_gun_3_huge = true, bent_genesis_marker_long = true,
                         bent_genesis_marker_short = true }
 local PIC_BENT, PIC_MESH, PIC_THICKNESS = "bent_creative_picture", "creative_picture", 0.06
 
-local model_cache = { bent = {}, ment = {} }
+local model_cache = { bent = {}, ment = {}, ment_typical = {} }
 
 -- a texture name the game really has, else nil
 local function real_tex(name)
@@ -246,14 +250,14 @@ local function bent_model(t)
         if ok then meshes[#meshes + 1] = mesh_entry(r) end
     end
     if #meshes == 0 then return false end
-    local scale, pulse = 1.0, true
+    local scale, pulse = 1.0, false
     if mod.__get_scale ~= nil then
         local ok, r = pcall(mod.__get_scale)
         if ok and type(r) == "number" then scale = r end
     end
     if mod.__get_pulsates ~= nil then
         local ok, r = pcall(mod.__get_pulsates)
-        if ok and r == false then pulse = false end
+        if ok and r then pulse = true end        -- (engine: lua_toboolean)
     end
     return { meshes = meshes, scale = scale, pulse = pulse }
 end
@@ -266,9 +270,9 @@ local function ment_static(t, var, getter)
     return nil
 end
 
-local function ment_model(t)
-    local mod = rawget(_G, t)
-    if type(mod) == "table" and mod.__on_render ~= nil then return false end
+-- the type's mesh model (also what ga_render_ment_typical draws for a type
+-- that draws itself, e.g. xar's wolf)
+local function ment_typical(t)
     if ment_static(t, "__hide", ga_ment_get_static_b) == true then return false end
     local mesh = ment_static(t, "__mesh", ga_ment_get_static_s)
     local e = mesh_entry(mesh)
@@ -279,19 +283,34 @@ local function ment_model(t)
     if type(r) ~= "number" or r <= 0 then r = 0.5 end
     local ok, inv = pcall(ga_mesh_get_inv_radius, mesh)
     if not ok or type(inv) ~= "number" then inv = 1.0 end
-    return { meshes = { e }, scale = r * inv, pulse = false }
+    return { meshes = { e }, scale = r * inv, pulse = false, radius = r }
 end
 
--- kind "bent" | "ment"; false when it has no model we can draw
+local function ment_model(t)
+    local mod = rawget(_G, t)
+    if type(mod) == "table" and mod.__on_render ~= nil then return false end
+    return ment_typical(t)
+end
+
+-- kind "bent" | "ment" | "ment_typical"; false when it has no model we can draw
 function C.ent_model(kind, t)
     local cache = model_cache[kind]
     if cache == nil or type(t) ~= "string" then return false end
     local m = cache[t]
     if m == nil then
-        m = (kind == "bent") and bent_model(t) or ment_model(t)
+        if kind == "bent" then m = bent_model(t)
+        elseif kind == "ment" then m = ment_model(t)
+        else m = ment_typical(t) end
         cache[t] = m
     end
     return m
+end
+
+-- a moving ent type's radius (its static __radius, else 0.5)
+local function ment_radius(t)
+    local r = ment_static(t, "__radius", ga_ment_get_static_f)
+    if type(r) == "number" and r > 0 then return r end
+    return 0.5
 end
 
 -- our picture's param -> { tex, w, h, fx, fy, ox, oy, oz } (the bent's own decode)
@@ -325,30 +344,181 @@ local function draw_picture(d, alpha)
     else ga_render_mesh_with_tex_no_lighting(PIC_MESH, d.tex) end
 end
 
--- what a schematic ent looks like: "model" (+ the model), "picture" (+ data) or nil
+-------------------------------------------------------------------------------
+-- Types that draw themselves. For a basic ent or a block whose type has
+-- __on_render(level, bp), the engine (FBW.exe BEntSystem::RenderBEnt /
+-- BlockAuxSystem::Render) puts the matrix at the cell's centre, calls it and
+-- draws nothing else for it: base's rings, xar's bookmarks / respawn points /
+-- plasma speed upgrade, and the blocks xar's text boxes and trophies really
+-- are (block_xar_journal, block_xar_trophy, block_bur_city_combo: not solid,
+-- no texture). Moving ents too (MEntSystem: __on_render(inst id, radius) -
+-- xar's wolf, singularity, genesis markers). Previews run that same
+-- function, inside a sandbox: during the call the world functions these read
+-- are stand-ins (there is no real cell / instance behind a preview, and a
+-- world read at a made-up spot can quit the game), "time" is the clock and
+-- the level is "the viewer's"; for the ghost (alpha) every mesh they draw is
+-- drawn see-through and unlit.
+-------------------------------------------------------------------------------
+local SELF_LEVEL = 0
+local self_cur   = nil        -- the ent / block being drawn: { pi, ps, vars }
+local self_draws = 0          -- meshes it drew
+local self_drew  = {}         -- type -> false: its __on_render drew nothing (last time)
+local self_err   = {}         -- type -> true: its error was printed
+
+-- the type's __on_render (basic ent or block type name), or nil
+function C.self_render_fn(name)
+    if type(name) ~= "string" then return nil end
+    local mod = rawget(_G, name)
+    if type(mod) == "table" and type(mod.__on_render) == "function" then return mod.__on_render end
+    return nil
+end
+
+local function self_var(name, default)
+    local v = self_cur and self_cur.vars and self_cur.vars[name]
+    if v == nil then return default end
+    return v
+end
+
+local function sandbox_globals(alpha)
+    local mesh_tex = ga_mesh_get_tex
+    local r_mesh, r_tex, r_tex_nl = ga_render_mesh, ga_render_mesh_with_tex, ga_render_mesh_with_tex_no_lighting
+    local r_tex_a, r_tex_a_nl = ga_render_mesh_with_tex_alpha, ga_render_mesh_with_tex_alpha_no_lighting
+    local t = {
+        ga_get_game_time         = function() return ga_get_sys_f("time.current") end,
+        ga_get_viewer_level      = function() return SELF_LEVEL end,
+        ga_bent_get_param_i      = function() return (self_cur and self_cur.pi) or 0 end,
+        ga_bent_get_param_s      = function() return (self_cur and self_cur.ps) or "" end,
+        ga_block_get_s           = function(l, bp, n) return tostring(self_var(n, "")) end,
+        ga_block_get_i           = function(l, bp, n) return math.floor(tonumber(self_var(n, 0)) or 0) end,
+        ga_block_get_f           = function(l, bp, n) return tonumber(self_var(n, 0.0)) or 0.0 end,
+        ga_block_get_b           = function(l, bp, n) return self_var(n, false) == true end,
+        ga_vcp_to_chunk_id       = function() return -1 end,
+        ga_bp_to_parent_chunk_id = function() return -1 end,
+        ga_chunk_id_to_path      = function() return "" end,
+        ga_get_respawn_path      = function() return "-" end,     -- (never "": respawn points show inactive)
+        ga_dyn_exists            = function() return false end,   -- (journal mod: "unlocked?" of an empty name)
+    }
+    if alpha then
+        local function see_through(m, tx, a)
+            self_draws = self_draws + 1
+            r_tex_a_nl(m, tx, alpha * (a or 1.0))
+        end
+        t.ga_render_mesh = function(m) see_through(m, mesh_tex(m)) end
+        t.ga_render_mesh_with_tex = see_through
+        t.ga_render_mesh_with_tex_no_lighting = see_through
+        t.ga_render_mesh_with_tex_alpha = see_through
+        t.ga_render_mesh_with_tex_alpha_no_lighting = see_through
+    else
+        local function counted(f)
+            return function(...) self_draws = self_draws + 1; return f(...) end
+        end
+        t.ga_render_mesh = counted(r_mesh)
+        t.ga_render_mesh_with_tex = counted(r_tex)
+        t.ga_render_mesh_with_tex_no_lighting = counted(r_tex_nl)
+        t.ga_render_mesh_with_tex_alpha = counted(r_tex_a)
+        t.ga_render_mesh_with_tex_alpha_no_lighting = counted(r_tex_a_nl)
+    end
+    -- moving ents: the instance is a stand-in too (id -1)
+    t.ga_ment_get_radius = function() return (self_cur and self_cur.r) or 0.5 end
+    t.ga_ment_get_type = function() return (self_cur and self_cur.t) or "" end
+    t.ga_render_matrix_frame_from_ment = function() end
+    t.ga_ment_get_i = function() return 0 end
+    t.ga_ment_get_f = function() return 0.0 end
+    t.ga_ment_get_s = function() return "" end
+    t.ga_ment_get_b = function() return false end
+    t.ga_render_ment_typical = function()              -- the type's mesh, as for the others
+        local m = self_cur and C.ent_model("ment_typical", self_cur.t)
+        if not m then return end
+        local tex = real_tex(self_cur.tex)
+        ga_render_push_matrix()
+        ga_render_matrix_scaled(m.scale, m.scale, m.scale)
+        for _, e in ipairs(m.meshes) do t.ga_render_mesh_with_tex(e.mesh, tex or e.tex) end
+        ga_render_pop_matrix()
+    end
+    return t
+end
+
+-- Draws self-drawing ents / blocks: list = { { t = type, x, y, z = the
+-- cell's centre, pi, ps (ents), vars = { api_name = ... } (blocks) }, ... }
+-- or, for moving ents, { kind = "ment", t, x, y, z = its spot, r = radius,
+-- tex = its __tex_override } (their __on_render takes (inst id, radius)).
+-- alpha: see draw_model. stand_in: a small see-through cube for those that
+-- drew nothing (or errored).
+function C.draw_self_list(list, alpha, stand_in)
+    if list == nil or #list == 0 then return end
+    local over, old = sandbox_globals(alpha), {}
+    for k, v in pairs(over) do old[k] = rawget(_G, k); rawset(_G, k, v) end
+    local missing = {}
+    local ok, err = pcall(function()
+        for _, s in ipairs(list) do
+            local f = C.self_render_fn(s.t)
+            local drew = false
+            if f then
+                self_cur, self_draws = s, 0
+                ga_render_push_matrix()
+                ga_render_matrix_translated(s.x, s.y, s.z)
+                local ok1, e1
+                if s.kind == "ment" then
+                    ok1, e1 = pcall(f, -1, s.r or 0.5)
+                else
+                    ok1, e1 = pcall(f, SELF_LEVEL, std.bp(math.floor(s.x), math.floor(s.y), math.floor(s.z)))
+                end
+                ga_render_pop_matrix()
+                self_cur = nil
+                drew = ok1 and self_draws > 0
+                if not ok1 and not self_err[s.t] then
+                    self_err[s.t] = true                 -- once per type, not every frame
+                    ga_console_print("creative preview: " .. s.t .. " __on_render error: " .. tostring(e1))
+                end
+            end
+            self_drew[s.t] = drew
+            if not drew then missing[#missing + 1] = s end
+        end
+    end)
+    for k, _ in pairs(over) do rawset(_G, k, old[k]) end
+    self_cur = nil
+    if not ok then error(err, 0) end
+    if stand_in then
+        for _, s in ipairs(missing) do
+            ga_render_push_matrix()
+            ga_render_matrix_translated(s.x, s.y, s.z)
+            local k = (s.kind == "ment") and 0.5 or 0.4         -- (same sizes as schem_ent_meshes')
+            ga_render_matrix_scaled(k, k, k)
+            pcall(ga_render_mesh_with_tex_alpha_no_lighting, "creative_area_box", "creative_cyan", 0.5)
+            ga_render_pop_matrix()
+        end
+    end
+end
+
+-- what a schematic ent looks like: "model" (+ the model), "picture" (+ data),
+-- "self" (draws itself) or nil
 local function sch_bent_look(b)
     if b.t == PIC_BENT then
         local d = picture_data(b.ps)
         if d then return "picture", d end
         return nil
     end
+    if C.self_render_fn(b.t) then return "self" end
     local m = C.ent_model("bent", b.t)
     if m then return "model", m end
     return nil
 end
 
 -- Schematic ents at box corner (ox, oy, oz). Lines (ghost only): the cyan box /
--- cross of every ent WITHOUT a model - call before any mesh (see area_fill).
+-- cross of every ent WITHOUT a model (or that drew nothing itself last time)
+-- - call before any mesh (see area_fill).
 function C.schem_ent_lines(sch, ox, oy, oz)
     for _, b in ipairs(sch.bents) do
-        if sch_bent_look(b) == nil then
+        local look = sch_bent_look(b)
+        if look == nil or (look == "self" and self_drew[b.t] == false) then
             draw_cells(std.bp(ox + b.x, oy + b.y, oz + b.z), 0, -0.3, CYAN, 1.5)
         end
     end
     local k = 0.35
     ga_render_color(std.vec(CYAN[1], CYAN[2], CYAN[3]))
     for _, m in ipairs(sch.ments) do
-        if not C.ent_model("ment", m.t) then
+        local own = C.self_render_fn(m.t) ~= nil
+        if (not own and not C.ent_model("ment", m.t)) or (own and self_drew[m.t] == false) then
             local x, y, z = ox + m.x, oy + m.y, oz + m.z
             ga_render_line_thick(std.vec(x - k, y, z), std.vec(x + k, y, z), 2.0)
             ga_render_line_thick(std.vec(x, y - k, z), std.vec(x, y + k, z), 2.0)
@@ -357,8 +527,10 @@ function C.schem_ent_lines(sch, ox, oy, oz)
     end
 end
 
--- Meshes of the schematic's ents. alpha: see draw_model. stand_in = true
--- (menu: no lines there) draws a small see-through cube for ents without a model.
+-- Meshes of the schematic's ents, and of its blocks that draw themselves
+-- (trophies, text boxes: C.schem_holo(sch).selfs, when sch is a schematic).
+-- alpha: see draw_model. stand_in = true (menu: no lines there) draws a small
+-- see-through cube for ents without a model.
 function C.schem_ent_meshes(sch, ox, oy, oz, alpha, stand_in)
     local function one(x, y, z, f)
         ga_render_push_matrix()
@@ -373,6 +545,7 @@ function C.schem_ent_meshes(sch, ox, oy, oz, alpha, stand_in)
             ga_render_mesh_with_tex_alpha_no_lighting("creative_area_box", "creative_cyan", 0.5)
         end
     end
+    local selfs = {}
     for _, b in ipairs(sch.bents) do
         local look, d = sch_bent_look(b)
         local x, y, z = ox + b.x + 0.5, oy + b.y + 0.5, oz + b.z + 0.5
@@ -380,19 +553,37 @@ function C.schem_ent_meshes(sch, ox, oy, oz, alpha, stand_in)
             one(x, y, z, function() draw_model(d, alpha) end)
         elseif look == "picture" then
             one(x, y, z, function() draw_picture(d, alpha) end)
+        elseif look == "self" then
+            selfs[#selfs + 1] = { t = b.t, x = x, y = y, z = z, pi = b.pi, ps = b.ps }
         elseif stand_in then
             one(x, y, z, cube(0.4))
         end
     end
-    for _, m in ipairs(sch.ments) do
-        local model = C.ent_model("ment", m.t)
-        local x, y, z = ox + m.x, oy + m.y, oz + m.z
-        if model then
-            one(x, y, z, function() draw_model(model, alpha, real_tex(m.tex)) end)
-        elseif stand_in then
-            one(x, y, z, cube(0.5))
+    if sch.cells ~= nil and sch.pal ~= nil and type(C.schem_holo) == "function" then
+        for _, s in ipairs(C.schem_holo(sch).selfs or {}) do
+            selfs[#selfs + 1] = { t = s.t, x = ox + s.x + 0.5, y = oy + s.y + 0.5, z = oz + s.z + 0.5, vars = s.vars }
         end
     end
+    for _, m in ipairs(sch.ments) do
+        local x, y, z = ox + m.x, oy + m.y, oz + m.z
+        -- m.r: its own radius (the chunk library's, when the generator gave it
+        -- one); else the type's
+        local own_r = (type(m.r) == "number" and m.r > 0) and m.r or nil
+        if C.self_render_fn(m.t) then
+            selfs[#selfs + 1] = { kind = "ment", t = m.t, x = x, y = y, z = z, r = own_r or ment_radius(m.t), tex = m.tex }
+        else
+            local model = C.ent_model("ment", m.t)
+            if model and own_r and type(model.radius) == "number" and model.radius > 0 then
+                model = { meshes = model.meshes, scale = model.scale * own_r / model.radius, pulse = model.pulse, radius = own_r }
+            end
+            if model then
+                one(x, y, z, function() draw_model(model, alpha, real_tex(m.tex)) end)
+            elseif stand_in then
+                one(x, y, z, cube(0.5))
+            end
+        end
+    end
+    C.draw_self_list(selfs, alpha, stand_in)
 end
 
 -- Holding a schematic: where L-click puts it. Outline of its box (orange when

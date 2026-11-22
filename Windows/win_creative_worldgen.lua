@@ -19,6 +19,17 @@ function C.world_seed()
     end
     return 0
 end
+
+-- the seed of the chunk the player is in (game side C.location_seed); the
+-- world seed if that's missing
+function C.location_seed()
+    local g = rawget(_G, "creative_g")
+    if type(g) == "table" and type(g.location_seed) == "function" then
+        local ok, v = pcall(g.location_seed)
+        if ok and type(v) == "number" then return v end
+    end
+    return C.world_seed()
+end
 local saved_dirty = false
 local has_error = false
 
@@ -381,8 +392,13 @@ end
 -- solid_unknown = every block in chunk.blocks is something you'd see (the
 -- chunk copies: air is already left out), so blocks without a known texture
 -- are drawn white with a colour per type instead of not at all, and only
--- texture names the game really has are used.
+-- texture names the game really has are used. Blocks and interactables that
+-- draw themselves (xar's text boxes and trophies are such blocks, rings and
+-- bookmarks such interactables) run their own __on_render the way the engine
+-- does (game_creative_render.lua C.draw_self_list), not a cube.
 function C.wg_render_chunk(view_cam, chunk, sub, solid_unknown)
+    local g = rawget(_G, "creative_g")
+    if type(g) ~= "table" then g = {} end
     -- RAW rendering...
     C.cam_apply(view_cam, 16, 16, 16)
     ga_render_set_depth_test_enabled(false)
@@ -403,9 +419,14 @@ function C.wg_render_chunk(view_cam, chunk, sub, solid_unknown)
         ga_render_pop_matrix()
     end
     ga_render_set_depth_test_enabled(true)
-    local tex_cache, tint = {}, {}
+    local tex_cache, tint, self_bt = {}, {}, {}
     local function btex(bt)
         if tex_cache[bt] then return tex_cache[bt] end
+        if g.self_render_fn and g.self_render_fn(bt) then
+            self_bt[bt] = true                   -- draws itself: no cube, hides nothing
+            tex_cache[bt] = ""
+            return ""
+        end
         local tex = C.block_tex(bt)
         if solid_unknown and bt ~= chunk.def then
             local real = (tex ~= "") and C.ntex(tex) or nil
@@ -427,11 +448,15 @@ function C.wg_render_chunk(view_cam, chunk, sub, solid_unknown)
         if not (x >= sub[1] and y >= sub[2] and z >= sub[3] and x <= sub[4] and y <= sub[5] and z <= sub[6]) then return false end
         return solid(chunk.blocks[x*256+y*16+z] or chunk.def)
     end
+    local selfs = {}
     for x = 0,15 do
         for y = 0,15 do
             for z = 0,15 do
                 local bt = chunk.blocks[x*256+y*16+z] or chunk.def
                 local tex = btex(bt)
+                if self_bt[bt] and x >= sub[1] and y >= sub[2] and z >= sub[3] and x <= sub[4] and y <= sub[5] and z <= sub[6] then
+                    selfs[#selfs + 1] = { t = bt, x = x + 0.5, y = y + 0.5, z = z + 0.5 }
+                end
                 if tex and tex ~= "" and x >= sub[1] and y >= sub[2] and z >= sub[3] and x <= sub[4] and y <= sub[5] and z <= sub[6] and
                     not (solidp(x+1,y,z) and solidp(x-1,y,z) and solidp(x,y+1,z) and solidp(x,y-1,z) and solidp(x,y,z+1) and solidp(x,y,z-1))
                     then
@@ -445,33 +470,25 @@ function C.wg_render_chunk(view_cam, chunk, sub, solid_unknown)
             end
         end
     end
-    -- Interactables. Types that draw themselves (__on_render) are asked to;
-    -- the rest get the schematic preview's models (Game/game_creative_render.lua
-    -- C.schem_ent_meshes): their mesh (__get_mesh / __get_mesh2, else the one
-    -- named like the type) WITH the mesh's own texture, scale and pulse - what
-    -- the engine draws - and only meshes the game surely has (an unknown mesh
-    -- name quits the game); a small see-through cube for types without one.
+    -- blocks that draw themselves
+    if #selfs > 0 and type(g.draw_self_list) == "function" then
+        ga_render_color(std.vec(1.0, 1.0, 1.0))
+        g.draw_self_list(selfs, nil, true)
+    end
+    -- Interactables: the schematic preview's (Game/game_creative_render.lua
+    -- C.schem_ent_meshes): types that draw themselves run their __on_render,
+    -- the rest get their mesh (__get_mesh / __get_mesh2, else the one named
+    -- like the type) WITH the mesh's own texture and scale - what the engine
+    -- draws - and only meshes the game surely has (an unknown mesh name quits
+    -- the game); a small see-through cube for types without one.
     local models = {}
     for i,v in pairs(chunk.bents) do
-        local bp = std.vec(i//256,i//16%16,i%16)
-        local x,y,z = bp.x,bp.y,bp.z
+        local x,y,z = i//256,i//16%16,i%16
         if x >= sub[1] and y >= sub[2] and z >= sub[3] and x <= sub[4] and y <= sub[5] and z <= sub[6] then
-            if _G[v] and _G[v].__on_render then
-                ga_render_push_matrix()
-                ga_render_matrix_translated(bp.x+0.5,bp.y+0.5,bp.z+0.5)
-                p.wrap_func_call(_G[v].__on_render,{0,bp},{
-                    ga_get_game_time = function()
-                        return ga_get_sys_f("time.current")
-                    end,
-                })
-                ga_render_pop_matrix()
-            else
-                models[#models + 1] = { x = x, y = y, z = z, t = v, pi = 0, ps = "" }
-            end
+            models[#models + 1] = { x = x, y = y, z = z, t = v, pi = 0, ps = "" }
         end
     end
-    local g = rawget(_G, "creative_g")
-    if #models > 0 and type(g) == "table" and type(g.schem_ent_meshes) == "function" then
+    if #models > 0 and type(g.schem_ent_meshes) == "function" then
         ga_render_color(std.vec(1.0, 1.0, 1.0))
         g.schem_ent_meshes({ bents = models, ments = {} }, 0, 0, 0, nil, true)
     end

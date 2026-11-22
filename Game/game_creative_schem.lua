@@ -864,7 +864,11 @@ end
 -- skipped), with that block's own texture - the same one the BLOCKS tab shows
 -- (Windows/win_creative_tex.lua C.block_tex; windows and game scripts share
 -- one Lua state). Blocks without a known texture get a flat colour per type.
--- Grouped by block type: { count, groups = { { tex, col, cells = { x, y, z, ... } } } }
+-- Blocks that draw themselves (trophies, text boxes: __on_render, see
+-- game_creative_render.lua) aren't cubes: they are listed in selfs and drawn
+-- by C.schem_ent_meshes, and they don't hide their neighbours.
+-- Grouped by block type: { count, groups = { { tex, col, cells = { x, y, z, ... } } },
+--                          selfs = { { t, x, y, z, vars }, ... } }
 -------------------------------------------------------------------------------
 
 C.HOLO_CELLS_MAX = 4000
@@ -889,18 +893,29 @@ end
 
 local function build_holo(sch)
     local sx, sy, sz, cells = sch.sx, sch.sy, sch.sz, sch.cells
+    local self_v = {}                            -- palette index -> true: draws itself
+    for v, name in ipairs(sch.pal) do
+        if C.self_render_fn and C.self_render_fn(name) then self_v[v] = true end
+    end
     local function filled(x, y, z)
         if x < 0 or y < 0 or z < 0 or x >= sx or y >= sy or z >= sz then return false end
-        return cells[1 + x + sx * (y + sy * z)] > 0
+        local v = cells[1 + x + sx * (y + sy * z)]
+        return v > 0 and not self_v[v]
     end
-    local groups, by_v, n = {}, {}, 0
+    local groups, by_v, n, selfs = {}, {}, 0, {}
+    local tro = sch.tro or {}
     local i = 0
     for z = 0, sz - 1 do
         for y = 0, sy - 1 do
             for x = 0, sx - 1 do
                 i = i + 1
                 local v = cells[i]
-                if v > 0 and n < C.HOLO_CELLS_MAX
+                if self_v[v] then
+                    if #selfs < C.HOLO_CELLS_MAX then
+                        selfs[#selfs + 1] = { t = sch.pal[v], x = x, y = y, z = z,
+                                              vars = tro[i] and { api_name = tro[i] } or nil }
+                    end
+                elseif v > 0 and n < C.HOLO_CELLS_MAX
                    and not (filled(x - 1, y, z) and filled(x + 1, y, z) and filled(x, y - 1, z)
                             and filled(x, y + 1, z) and filled(x, y, z - 1) and filled(x, y, z + 1)) then
                     local g = by_v[v]
@@ -918,7 +933,7 @@ local function build_holo(sch)
             end
         end
     end
-    return { count = n, groups = groups }
+    return { count = n, groups = groups, selfs = selfs }
 end
 
 function C.schem_holo(sch)

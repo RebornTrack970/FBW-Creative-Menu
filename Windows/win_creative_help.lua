@@ -25,7 +25,7 @@ local function tab_help()
             "VIEW: ALL / * FAV / RECENT.   SORT: A-Z or CATEGORY.",
             "BRUSH: SINGLE / CUBE / SPHERE, SIZE - / + = brush radius.",
             "PREVIEW (bottom right, on by default): 3D preview on the right of the block under the mouse (else the selected one). R-click a block = keep showing it (cyan frame), R-click it again = follow the mouse. Clicking picks a block as usual.",
-            "It shows a chunk inside the block: Lua blocks run their generator, built-in blocks show one made by the game's own generator (a library that comes with the mod). Drag = turn, gizmo = look from a side.",
+            "It shows a chunk inside the block: Lua blocks run their generator, built-in blocks show one made by the game's own generator (a library that comes with the mod). Blocks with randomness change with the chunk you're in. Drag = turn, gizmo = look from a side.",
         }},
         [C.TAB_WEAPONS] = { "WEAPONS", {
             "Click a gun = equip it. Click its ammo / upgrade number to type a value.",

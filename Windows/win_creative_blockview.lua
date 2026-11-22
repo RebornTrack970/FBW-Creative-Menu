@@ -36,19 +36,24 @@ end
 -- (it errored), "lib" (from the chunk library), "none" (not in the library).
 -- Kept for the last CACHE_MAX blocks, so moving the mouse over the grid
 -- doesn't run a generator again (or print its error again) every time.
+-- Seeded with the chunk the player is in (C.location_seed): random Lua
+-- generators and the library's sample pick change from place to place. The
+-- cache is emptied when that seed changes (the player went to another chunk).
 local CACHE_MAX = 24
-local cache, cache_order = {}, {}
+local cache, cache_order, cache_seed = {}, {}, nil
 local function preview_gen(bt)
+    local seed = C.location_seed()
+    if seed ~= cache_seed then cache, cache_order, cache_seed = {}, {}, seed end
     local g = cache[bt]
     if g then return g end
     g = { chunk = nil, kind = "none" }
     if C.wg_has_gen(bt) then
-        g.chunk = C.wg_generate(bt, C.world_seed())             -- nil = errored (printed)
+        g.chunk = C.wg_generate(bt, seed)                       -- nil = errored (printed)
         g.kind = g.chunk and "lua" or "error"
     else
         local gs = game()
         if gs and gs.clib_chunk then
-            local ok, chunk = pcall(gs.clib_chunk, bt, C.world_seed())    -- (random types: the world seed picks)
+            local ok, chunk = pcall(gs.clib_chunk, bt, seed)    -- (random types: the seed picks)
             if ok and type(chunk) == "table" then g.chunk, g.kind = chunk, "lib" end
         end
     end
@@ -59,11 +64,21 @@ local function preview_gen(bt)
 end
 
 -- the block to show: the pinned one, else the tile under the mouse, else the
--- selected block
+-- selected block. The last hovered tile is kept for HOVER_HOLD seconds after
+-- the mouse leaves it, so crossing the gap between two tiles doesn't flash
+-- the selected block for a frame.
+local HOVER_HOLD = 0.1
+local last_hover, last_hover_t = nil, -1
 local function preview_bt(wid)
     if S.block_pin ~= nil then return S.block_pin end
+    local now = ga_get_sys_f("time.current")
     local gi = C.hovered_index(ga_win_get_cursor_pos(wid))
-    if gi >= 1 and S.items[gi] then return S.items[gi].raw end
+    if gi >= 1 and S.items[gi] then
+        last_hover, last_hover_t = S.items[gi].raw, now
+        return last_hover
+    end
+    if last_hover ~= nil and now - last_hover_t <= HOVER_HOLD then return last_hover end
+    last_hover = nil
     local k, r = C.cur_entry()
     if k == "block" and r ~= "" then return r end
     return nil

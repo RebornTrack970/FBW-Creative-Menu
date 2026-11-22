@@ -392,7 +392,11 @@ function C.block_tex(raw)
     elseif block_tex_overrides[raw] then
         found = block_tex_overrides[raw]
     else
-        found = fuzzy_tex(string.lower(C.clean_name(raw)), "block_", DROP_TOKENS)
+        -- built-in blocks: the game's own texture for it (Game/creative_block_tex_data.lua),
+        -- else a guess from the name
+        local real = rawget(_G, "creative_block_tex")
+        real = type(real) == "table" and real[raw] or nil
+        found = (real and C.ntex(real)) or fuzzy_tex(string.lower(C.clean_name(raw)), "block_", DROP_TOKENS)
     end
     -- TODO error handling here
     found = found or ""
